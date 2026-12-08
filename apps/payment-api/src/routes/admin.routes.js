@@ -100,11 +100,30 @@ function resolveSellingModeAndMethods(body, currentBranding = {}) {
  */
 export function registerAdminRoutes(server, ctx) {
   const clientLoginAttempts = new Map();
-  const resolveMerchant = (req, explicitId = null) => {
+ const resolveMerchant = async (req, explicitId = null) => {
     const targetId = explicitId || (req ? (req.query?.merchantId || req.headers?.['x-merchant-id']) : null);
     if (targetId) {
       const found = ctx.merchantRepo.findById(targetId);
       if (found) return found;
+
+      if (supabase) {
+        const { data: sbClient } = await supabase
+          .from('clients')
+          .select('*')
+          .eq('api_key', targetId)
+          .maybeSingle();
+
+        if (sbClient) {
+          return {
+            id: sbClient.api_key || String(sbClient.id),
+            businessName: sbClient.name,
+            slug: sbClient.slug,
+            contactEmail: sbClient.email,
+            contactPhone: sbClient.phone,
+            branding: { appName: sbClient.name, websiteUrl: sbClient.website_url }
+          };
+        }
+      }
     }
     return ctx.merchantRepo.getDefault
       ? ctx.merchantRepo.getDefault()
@@ -705,12 +724,60 @@ export function registerAdminRoutes(server, ctx) {
     });
   });
 
+ // Helper: Sync UPI account state to Supabase
+  const syncUpiToSupabase = async (acc) => {
+    if (!supabase || !acc) return;
+    if (acc.isActive) {
+      await supabase
+        .from('upi_accounts')
+        .update({ is_active: false, updated_at: new Date().toISOString() })
+        .eq('merchant_id', acc.merchantId)
+        .neq('id', acc.id);
+    }
+    const { error } = await supabase.from('upi_accounts').upsert({
+      id: acc.id,
+      merchant_id: acc.merchantId,
+      upi_id: acc.upiId,
+      payee_name: acc.payeeName,
+      is_merchant_enabled: Boolean(acc.isMerchantEnabled),
+      is_active: Boolean(acc.isActive),
+      updated_at: new Date().toISOString()
+    });
+    if (error) console.error('[Supabase UPI Save Error]:', error.message);
+  };
+
+  // Helper: Load merchant VPAs from Supabase (fallback to SQLite)
+  const fetchMerchantUpiAccounts = async (merchantId) => {
+    if (supabase) {
+      const { data, error } = await supabase
+        .from('upi_accounts')
+        .select('*')
+        .eq('merchant_id', merchantId)
+        .order('created_at', { ascending: false });
+
+      if (!error && Array.isArray(data) && data.length > 0) {
+        return data.map(r => ({
+          id: r.id,
+          merchantId: r.merchant_id,
+          upiId: r.upi_id,
+          payeeName: r.payee_name,
+          isMerchantEnabled: r.is_merchant_enabled,
+          isActive: r.is_active,
+          isSlotBusy: false,
+          createdAt: r.created_at,
+          updatedAt: r.updated_at
+        }));
+      }
+    }
+    return ctx.accountRepo.findByMerchantId(merchantId);
+  };
+
   // GET /api/v1/admin/upi-settings
   server.get('/api/v1/admin/upi-settings', async (req, res) => {
-    let merchant = resolveMerchant(req);
-
-    const account = merchant ? ctx.accountRepo.findActiveForMerchant(merchant.id) : null;
-    const accounts = merchant ? ctx.accountRepo.findByMerchantId(merchant.id) : [];
+    let merchant = await resolveMerchant(req);
+    const merchantId = merchant ? merchant.id : (req.query?.merchantId || req.headers?.['x-merchant-id'] || '00000000-0000-0000-0000-000000000001');
+    const accounts = await fetchMerchantUpiAccounts(merchantId);
+    const account = accounts.find(a => a.isActive) || null;
 
     if (!account) {
       HttpServer.json(res, 200, {
@@ -735,14 +802,15 @@ export function registerAdminRoutes(server, ctx) {
 
   // GET /api/v1/admin/upi-accounts (List all merchant VPAs)
   server.get('/api/v1/admin/upi-accounts', async (req, res) => {
-    let merchant = resolveMerchant(req);
+    let merchant = await resolveMerchant(req);
+    const merchantId = merchant ? merchant.id : (req.query?.merchantId || req.headers?.['x-merchant-id']);
 
-    if (!merchant) {
+    if (!merchantId) {
       HttpServer.json(res, 404, { error: 'Merchant not found' });
       return;
     }
 
-    const accounts = ctx.accountRepo.findByMerchantId(merchant.id);
+    const accounts = await fetchMerchantUpiAccounts(merchantId);
     HttpServer.json(res, 200, {
       accounts: accounts.map(a => ({
         id: a.id,
@@ -762,7 +830,7 @@ export function registerAdminRoutes(server, ctx) {
   server.post('/api/v1/admin/upi-accounts', async (req, res) => {
     const body = await HttpServer.parseBody(req);
     const { upiId, payeeName, isActive } = body;
-    let merchant = resolveMerchant(req, body.merchantId);
+    let merchant = await resolveMerchant(req, body.merchantId);
 
     if (!merchant) {
       HttpServer.json(res, 404, { error: 'Merchant not found' });
@@ -779,7 +847,7 @@ export function registerAdminRoutes(server, ctx) {
       return;
     }
 
-    const existingAccounts = ctx.accountRepo.findByMerchantId(merchant.id);
+    const existingAccounts = await fetchMerchantUpiAccounts(merchant.id);
     const shouldActivate = isActive !== undefined ? Boolean(isActive) : (existingAccounts.length === 0);
 
     const account = ctx.accountRepo.create({
@@ -789,6 +857,8 @@ export function registerAdminRoutes(server, ctx) {
       isMerchantEnabled: true,
       isActive: shouldActivate
     });
+
+    await syncUpiToSupabase(account);
 
     ctx.auditRepo.log({
       merchantId: merchant.id,
@@ -813,11 +883,21 @@ export function registerAdminRoutes(server, ctx) {
   server.post('/api/v1/admin/upi-accounts/:id/activate', async (req, res, params) => {
     const account = ctx.accountRepo.findById(params.id);
     if (!account) {
+      if (supabase) {
+        const { data: sbAcc } = await supabase.from('upi_accounts').select('*').eq('id', params.id).single();
+        if (sbAcc) {
+          await supabase.from('upi_accounts').update({ is_active: false }).eq('merchant_id', sbAcc.merchant_id);
+          await supabase.from('upi_accounts').update({ is_active: true, updated_at: new Date().toISOString() }).eq('id', params.id);
+          HttpServer.json(res, 200, { success: true, activeAccount: { id: sbAcc.id, upiId: sbAcc.upi_id, payeeName: sbAcc.payee_name, isActive: true } });
+          return;
+        }
+      }
       HttpServer.json(res, 404, { error: `UPI Account not found: ${params.id}` });
       return;
     }
 
     const updated = ctx.accountRepo.activateAccount(account.merchantId, account.id);
+    await syncUpiToSupabase(updated);
 
     ctx.auditRepo.log({
       merchantId: account.merchantId,
@@ -842,6 +922,18 @@ export function registerAdminRoutes(server, ctx) {
   server.post('/api/v1/admin/upi-accounts/:id/toggle', async (req, res, params) => {
     const account = ctx.accountRepo.findById(params.id);
     if (!account) {
+      if (supabase) {
+        const { data: sbAcc } = await supabase.from('upi_accounts').select('*').eq('id', params.id).single();
+        if (sbAcc) {
+          const nextState = !sbAcc.is_active;
+          if (nextState) {
+            await supabase.from('upi_accounts').update({ is_active: false }).eq('merchant_id', sbAcc.merchant_id);
+          }
+          await supabase.from('upi_accounts').update({ is_active: nextState, updated_at: new Date().toISOString() }).eq('id', params.id);
+          HttpServer.json(res, 200, { success: true, account: { id: sbAcc.id, upiId: sbAcc.upi_id, payeeName: sbAcc.payee_name, isActive: nextState } });
+          return;
+        }
+      }
       HttpServer.json(res, 404, { error: `UPI Account not found: ${params.id}` });
       return;
     }
@@ -852,6 +944,8 @@ export function registerAdminRoutes(server, ctx) {
     } else {
       updated = ctx.accountRepo.activateAccount(account.merchantId, account.id);
     }
+
+    await syncUpiToSupabase(updated);
 
     ctx.auditRepo.log({
       merchantId: account.merchantId,
@@ -872,12 +966,20 @@ export function registerAdminRoutes(server, ctx) {
   server.delete('/api/v1/admin/upi-accounts/:id', async (req, res, params) => {
     const account = ctx.accountRepo.findById(params.id);
     if (!account) {
+      if (supabase) {
+        await supabase.from('upi_accounts').delete().eq('id', params.id);
+        HttpServer.json(res, 200, { success: true, deletedId: params.id });
+        return;
+      }
       HttpServer.json(res, 404, { error: `UPI Account not found: ${params.id}` });
       return;
     }
 
     try {
       ctx.accountRepo.deleteAccount(account.merchantId, account.id);
+      if (supabase) {
+        await supabase.from('upi_accounts').delete().eq('id', account.id);
+      }
       ctx.auditRepo.log({
         merchantId: account.merchantId,
         entityType: 'PAYMENT_RECEIVING_ACCOUNT',
@@ -896,7 +998,7 @@ export function registerAdminRoutes(server, ctx) {
   server.post('/api/v1/admin/upi-settings', async (req, res) => {
     const body = await HttpServer.parseBody(req);
     const { upiId, payeeName, isMerchantEnabled } = body;
-    let merchant = resolveMerchant(req, body.merchantId);
+    let merchant = await resolveMerchant(req, body.merchantId);
 
     if (!merchant) {
       HttpServer.json(res, 404, { error: 'Merchant not found' });
@@ -920,6 +1022,8 @@ export function registerAdminRoutes(server, ctx) {
       payeeName?.trim() || merchant.businessName,
       isEnabled
     );
+
+    await syncUpiToSupabase(updatedAccount);
 
     ctx.auditRepo.log({
       merchantId: merchant.id,
