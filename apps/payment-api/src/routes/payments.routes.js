@@ -1,6 +1,11 @@
+import { createClient } from '@supabase/supabase-js';
 import { HttpServer } from '../server.js';
 import { toPaise, toRupeesString, resolveRuntimeUrls, PaymentStatus } from '@youpi/common';
 import { isTerminalStatus, toPublicOutcome } from '@youpi/core';
+
+const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_KEY)
+  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY)
+  : null;
 
 /**
  * Registers merchant-facing payment routes.
@@ -50,13 +55,37 @@ export function registerPaymentRoutes(server, ctx) {
     const idempotencyKey = req.headers['idempotency-key'] || body.idempotencyKey;
 
     // Resolve merchant (default to first/demo merchant if none passed in header)
-    const merchantId = req.headers['x-merchant-id'] || body.merchantId;
-    let merchant;
-    if (merchantId) {
-      merchant = ctx.merchantRepo.findById(merchantId);
-    } else {
-      merchant = ctx.merchantRepo.getDefault ? ctx.merchantRepo.getDefault() : (ctx.merchantRepo.findById('00000000-0000-0000-0000-000000000001') || ctx.merchantRepo.findAll()[0]);
-    }
+ const merchantId = req.headers['x-merchant-id'] || body.merchantId;
+ let merchant;
+ if (merchantId) {
+   merchant = ctx.merchantRepo.findById(merchantId);
+   if (!merchant && supabase) {
+     const { data: sbClient } = await supabase
+       .from('clients')
+       .select('*')
+       .eq('api_key', merchantId)
+       .maybeSingle();
+
+     if (sbClient) {
+       const slug = sbClient.slug || String(sbClient.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+       merchant = ctx.merchantRepo.findBySlug(slug) || ctx.merchantRepo.create({
+         businessName: sbClient.name,
+         slug,
+         contactEmail: sbClient.email || 'merchant@ayupay.org',
+         contactPhone: sbClient.phone || '0000000000',
+         branding: { appName: sbClient.name, websiteUrl: sbClient.website_url || '', envMode: 'production' }
+       });
+       if (sbClient.api_key && merchant.id !== sbClient.api_key) {
+         try {
+           ctx.db.execute('UPDATE merchants SET id = ? WHERE slug = ?', [sbClient.api_key, slug]);
+           merchant = ctx.merchantRepo.findById(sbClient.api_key) || merchant;
+         } catch {}
+       }
+     }
+   }
+ } else {
+   merchant = ctx.merchantRepo.getDefault ? ctx.merchantRepo.getDefault() : (ctx.merchantRepo.findById('00000000-0000-0000-0000-000000000001') || ctx.merchantRepo.findAll()[0]);
+ }
 
     if (!merchant) {
       HttpServer.json(res, 400, { error: 'Merchant not found or not configured.' });
@@ -162,26 +191,44 @@ export function registerPaymentRoutes(server, ctx) {
 
     let receivingAccountId = null;
     let receivingAccountSnapshot = null;
-    if (!isCounterPayment) {
-      // Resolve active receiving account for UPI
-      const receivingAccount = ctx.accountRepo.findActiveForMerchant(merchant.id);
-      if (!receivingAccount) {
-        HttpServer.json(res, 422, {
-          success: false,
-          code: 'NO_ACTIVE_UPI_ACCOUNT',
-          error: 'No active UPI receiving account configured for this merchant.',
-          message: 'Add and activate a UPI receiving account in the merchant dashboard, then try again.'
-        });
-        return;
-      }
-      receivingAccountId = receivingAccount.id;
-      receivingAccountSnapshot = {
-        id: receivingAccount.id,
-        upiId: receivingAccount.upiId,
-        payeeName: receivingAccount.payeeName,
-        isMerchantEnabled: receivingAccount.isMerchantEnabled
-      };
-    }
+   if (!isCounterPayment) {
+   if (supabase) {
+     const { data: sbUpi } = await supabase
+       .from('upi_accounts')
+       .select('*')
+       .eq('merchant_id', merchant.id)
+       .eq('is_active', true)
+       .maybeSingle();
+
+     if (sbUpi) {
+       ctx.accountRepo.upsertActiveForMerchant(
+         merchant.id,
+         sbUpi.upi_id,
+         sbUpi.payee_name,
+         true
+       );
+     }
+   }
+
+   // Resolve active receiving account for UPI
+   const receivingAccount = ctx.accountRepo.findActiveForMerchant(merchant.id);
+   if (!receivingAccount) {
+     HttpServer.json(res, 422, {
+       success: false,
+       code: 'NO_ACTIVE_UPI_ACCOUNT',
+       error: 'No active UPI receiving account configured for this merchant.',
+       message: 'Add and activate a UPI receiving account in the merchant dashboard, then try again.'
+     });
+     return;
+   }
+   receivingAccountId = receivingAccount.id;
+   receivingAccountSnapshot = {
+     id: receivingAccount.id,
+     upiId: receivingAccount.upiId,
+     payeeName: receivingAccount.payeeName,
+     isMerchantEnabled: receivingAccount.isMerchantEnabled
+   };
+ }
 
     // Resolve customer if provided (optional pre-existing customer)
     let customerId = body.customerId || null;
