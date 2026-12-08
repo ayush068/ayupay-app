@@ -155,7 +155,7 @@ export function registerAdminRoutes(server, ctx) {
       HttpServer.json(res, setupKey ? 401 : 503, { error: setupKey ? 'Client login setup key is incorrect.' : 'Client login setup is unavailable. Configure CLIENT_PORTAL_ADMIN_KEY on the server first.' });
       return;
     }
-    const merchant = resolveMerchant(req);
+    const merchant = await resolveMerchant(req);
     const email = String(merchant?.contactEmail || '').trim().toLowerCase();
     if (!merchant || !email) {
       HttpServer.json(res, 400, { error: 'Set a contact email for this merchant before issuing a client login.' });
@@ -268,7 +268,7 @@ export function registerAdminRoutes(server, ctx) {
   // Public, privacy-light storefront page-view ping. Store only a random browser key, page and referrer; no IP address.
   server.post('/api/v1/analytics/visit', async (req, res) => {
     const body = await HttpServer.parseBody(req).catch(() => ({}));
-    const merchant = resolveMerchant(req, body.merchantId);
+    const merchant = await resolveMerchant(req, body.merchantId);
     const visitorKey = String(body.visitorKey || '').slice(0, 80);
     if (!merchant || !visitorKey) {
       HttpServer.json(res, 400, { error: 'A valid merchant and visitor key are required.' });
@@ -284,7 +284,7 @@ export function registerAdminRoutes(server, ctx) {
   // Public merchant contact form. Entries are visible only in the corresponding merchant's admin view.
   server.post('/api/v1/contact', async (req, res) => {
     const body = await HttpServer.parseBody(req).catch(() => ({}));
-    const merchant = resolveMerchant(req, body.merchantId);
+    const merchant = await resolveMerchant(req, body.merchantId);
     const name = String(body.name || '').trim().slice(0, 255);
     const email = String(body.email || '').trim().slice(0, 255);
     const phone = String(body.phone || '').trim().slice(0, 32);
