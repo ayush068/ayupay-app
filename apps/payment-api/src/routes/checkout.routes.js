@@ -414,16 +414,39 @@ export function registerCheckoutRoutes(server, ctx) {
     let payeeVpa = receivingAccount?.upiId || snapshot?.upiId || null;
     let payeeName = receivingAccount?.payeeName || snapshot?.payeeName || merchant?.businessName || 'Merchant Store';
 
-    // Always pull latest client name & active UPI VPA from Supabase so checkout never shows stale names
+// Always pull latest client name & active UPI VPA from Supabase so checkout never shows stale names
     if (supabase) {
-      const [{ data: sbClient }, { data: sbUpi }] = await Promise.all([
-        supabase.from('clients').select('name').eq('api_key', session.merchantId).maybeSingle(),
-        supabase.from('upi_accounts').select('*').eq('merchant_id', session.merchantId).eq('is_active', true).maybeSingle()
-      ]);
+      let { data: sbUpi } = await supabase
+        .from('upi_accounts')
+        .select('*')
+        .eq('merchant_id', session.merchantId)
+        .eq('is_active', true)
+        .order('updated_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      // Fallback: if storefront used default demo merchantId, use the latest active VPA in Supabase
+      if (!sbUpi) {
+        const { data: latestActiveUpi } = await supabase
+          .from('upi_accounts')
+          .select('*')
+          .eq('is_active', true)
+          .order('updated_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        sbUpi = latestActiveUpi;
+      }
+
+      const targetMerchantId = sbUpi?.merchant_id || session.merchantId;
+      const { data: sbClient } = await supabase
+        .from('clients')
+        .select('name')
+        .eq('api_key', targetMerchantId)
+        .maybeSingle();
 
       if (sbClient?.name) {
         merchant = {
-          ...(merchant || { id: session.merchantId }),
+          ...(merchant || { id: targetMerchantId }),
           businessName: sbClient.name,
           branding: { ...(merchant?.branding || {}), appName: sbClient.name }
         };
