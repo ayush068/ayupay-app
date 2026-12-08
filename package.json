@@ -22,6 +22,9 @@
     "test:acceptance": "node --test scripts/production-infrastructure.test.js",
     "typecheck": "tsc -b --noEmit"
   },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1"
+  },
   "devDependencies": {
     "@types/node": "^22.13.0",
     "typescript": "^5.7.3"
