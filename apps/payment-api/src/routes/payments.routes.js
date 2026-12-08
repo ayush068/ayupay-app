@@ -191,24 +191,37 @@ export function registerPaymentRoutes(server, ctx) {
 
     let receivingAccountId = null;
     let receivingAccountSnapshot = null;
-   if (!isCounterPayment) {
-   if (supabase) {
-     const { data: sbUpi } = await supabase
-       .from('upi_accounts')
-       .select('*')
-       .eq('merchant_id', merchant.id)
-       .eq('is_active', true)
-       .maybeSingle();
+  if (!isCounterPayment) {
+      if (supabase) {
+        let { data: sbUpi } = await supabase
+          .from('upi_accounts')
+          .select('*')
+          .eq('merchant_id', merchant.id)
+          .eq('is_active', true)
+          .order('updated_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
 
-     if (sbUpi) {
-       ctx.accountRepo.upsertActiveForMerchant(
-         merchant.id,
-         sbUpi.upi_id,
-         sbUpi.payee_name,
-         true
-       );
-     }
-   }
+        if (!sbUpi) {
+          const { data: latestActiveUpi } = await supabase
+            .from('upi_accounts')
+            .select('*')
+            .eq('is_active', true)
+            .order('updated_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          sbUpi = latestActiveUpi;
+        }
+
+        if (sbUpi) {
+          ctx.accountRepo.upsertActiveForMerchant(
+            merchant.id,
+            sbUpi.upi_id,
+            sbUpi.payee_name,
+            true
+          );
+        }
+      }
 
    // Resolve active receiving account for UPI
    const receivingAccount = ctx.accountRepo.findActiveForMerchant(merchant.id);
