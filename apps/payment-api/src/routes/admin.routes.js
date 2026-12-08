@@ -1250,14 +1250,12 @@ const resolveMerchant = async (req, explicitId = null) => {
   });
 
   // GET /api/v1/admin/merchant-settings
-  server.get('/api/v1/admin/merchant-settings', async (req, res) => {
-    let merchant = req.query.merchantId ? ctx.merchantRepo.findById(req.query.merchantId) : (req.headers['x-merchant-id'] ? ctx.merchantRepo.findById(req.headers['x-merchant-id']) : null);
-    if (!merchant) merchant = ctx.merchantRepo.getDefault ? ctx.merchantRepo.getDefault() : (ctx.merchantRepo.findById('00000000-0000-0000-0000-000000000001') || ctx.merchantRepo.findAll()[0]);
-
-    if (!merchant) {
-      HttpServer.json(res, 404, { error: 'Merchant not found' });
-      return;
-    }
+server.get('/api/v1/admin/merchant-settings', async (req, res) => {
+  let merchant = await resolveMerchant(req);
+  if (!merchant) {
+    HttpServer.json(res, 404, { error: 'Merchant not found' });
+    return;
+  }
 
     const branding = merchant.branding || {};
     const modeResult = resolveSellingModeAndMethods({}, branding);
