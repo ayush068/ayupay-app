@@ -100,7 +100,7 @@ function resolveSellingModeAndMethods(body, currentBranding = {}) {
  */
 export function registerAdminRoutes(server, ctx) {
   const clientLoginAttempts = new Map();
- const resolveMerchant = async (req, explicitId = null) => {
+const resolveMerchant = async (req, explicitId = null) => {
     const targetId = explicitId || (req ? (req.query?.merchantId || req.headers?.['x-merchant-id']) : null);
     if (targetId) {
       const found = ctx.merchantRepo.findById(targetId);
@@ -114,10 +114,34 @@ export function registerAdminRoutes(server, ctx) {
           .maybeSingle();
 
         if (sbClient) {
+          const slug = sbClient.slug || String(sbClient.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+          const bySlug = ctx.merchantRepo.findBySlug(slug);
+          if (bySlug) return bySlug;
+
+          // Ensure merchant exists in SQLite so UPI accounts & settings don't fail FK checks
+          try {
+            ctx.db.execute(
+              `INSERT OR IGNORE INTO merchants (id, business_name, slug, contact_email, contact_phone, branding_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                sbClient.api_key,
+                sbClient.name,
+                slug,
+                sbClient.email || '',
+                sbClient.phone || '',
+                JSON.stringify({ appName: sbClient.name, websiteUrl: sbClient.website_url || '', envMode: 'production' }),
+                new Date().toISOString(),
+                new Date().toISOString()
+              ]
+            );
+            const synced = ctx.merchantRepo.findById(sbClient.api_key);
+            if (synced) return synced;
+          } catch {}
+
           return {
             id: sbClient.api_key || String(sbClient.id),
             businessName: sbClient.name,
-            slug: sbClient.slug,
+            slug,
             contactEmail: sbClient.email,
             contactPhone: sbClient.phone,
             branding: { appName: sbClient.name, websiteUrl: sbClient.website_url }
@@ -129,7 +153,6 @@ export function registerAdminRoutes(server, ctx) {
       ? ctx.merchantRepo.getDefault()
       : (ctx.merchantRepo.findById('00000000-0000-0000-0000-000000000001') || ctx.merchantRepo.findAll()[0]);
   };
-
   const getClientSession = (req) => {
     const token = String(req.headers?.authorization || '').replace(/^Bearer\s+/i, '').trim();
     if (!token) return null;
@@ -303,7 +326,7 @@ export function registerAdminRoutes(server, ctx) {
 
   // Admin-only dashboard data, scoped to the currently selected merchant.
   server.get('/api/v1/admin/storefront-activity', async (req, res) => {
-    const merchant = resolveMerchant(req);
+    const merchant = await resolveMerchant(req);
     const today = new Date().toISOString().slice(0, 10);
     const summary = ctx.db.queryOne(`
       SELECT COUNT(*) AS pageViews,
@@ -1052,7 +1075,7 @@ export function registerAdminRoutes(server, ctx) {
 
   // GET /api/v1/admin/all-settings (Unified Settings Read)
   server.get('/api/v1/admin/all-settings', async (req, res) => {
-    let merchant = resolveMerchant(req);
+    let merchant = await resolveMerchant(req);
 
     if (!merchant) {
       HttpServer.json(res, 404, { error: 'Merchant not found' });
@@ -1107,7 +1130,7 @@ export function registerAdminRoutes(server, ctx) {
   // POST /api/v1/admin/all-settings (Atomic Unified Settings Write)
   server.post('/api/v1/admin/all-settings', async (req, res) => {
     const body = await HttpServer.parseBody(req);
-    let merchant = resolveMerchant(req, body.merchantId);
+    let merchant =await resolveMerchant(req, body.merchantId);
 
     if (!merchant) {
       HttpServer.json(res, 404, { error: 'Merchant not found' });
@@ -1824,7 +1847,7 @@ if (currentStatus === 'DISCONNECTED') {
 
     if (!command || !command.trim()) {
       // Fallback to stored tunnel command in merchant branding
-      const merchant = resolveMerchant(req);
+      const merchant = await resolveMerchant(req);
       command = merchant?.branding?.cloudflareTunnelCommand;
     }
 
@@ -1835,7 +1858,7 @@ if (currentStatus === 'DISCONNECTED') {
 
     try {
       // Save command in merchant branding if provided
-      const merchant = resolveMerchant(req);
+      const merchant =await resolveMerchant(req);
       if (merchant && body.command) {
         const currentBranding = merchant.branding || {};
         ctx.merchantRepo.update(merchant.id, {
@@ -1858,7 +1881,7 @@ if (currentStatus === 'DISCONNECTED') {
 
   // GET /api/v1/admin/gmail/credentials
   server.get('/api/v1/admin/gmail/credentials', async (req, res) => {
-    let merchant = resolveMerchant(req, req.query?.merchantId);
+    let merchant = await resolveMerchant(req, req.query?.merchantId);
     const merchantId = merchant ? merchant.id : (req.query?.merchantId || '00000000-0000-0000-0000-000000000001');
     const branding = merchant?.branding || {};
     const gmailConfig = branding.gmailConfig || {};
@@ -1895,7 +1918,7 @@ if (currentStatus === 'DISCONNECTED') {
 
   // GET /api/v1/admin/gmail/oauth/start (Pre-builds canonical Google OAuth Login URL)
   server.get('/api/v1/admin/gmail/oauth/start', async (req, res) => {
-    let merchant = resolveMerchant(req, req.query?.merchantId);
+    let merchant = await resolveMerchant(req, req.query?.merchantId);
     const branding = merchant?.branding || {};
     const gmailConfig = branding.gmailConfig || {};
 
@@ -1921,7 +1944,7 @@ if (currentStatus === 'DISCONNECTED') {
   // POST /api/v1/admin/gmail/disconnect (Cleanly unlinks Google account and clears stored tokens)
   server.post('/api/v1/admin/gmail/disconnect', async (req, res) => {
     const body = await HttpServer.parseBody(req).catch(() => ({}));
-    let merchant = resolveMerchant(req, body.merchantId);
+    let merchant = await resolveMerchant(req, body.merchantId);
     const merchantId = merchant ? merchant.id : (body.merchantId || '00000000-0000-0000-0000-000000000001');
     if (!merchant) {
       HttpServer.json(res, 404, { error: 'Merchant not found' });
@@ -1973,7 +1996,7 @@ if (currentStatus === 'DISCONNECTED') {
   // POST /api/v1/admin/gmail/credentials
   server.post('/api/v1/admin/gmail/credentials', async (req, res) => {
     const body = await HttpServer.parseBody(req).catch(() => ({}));
-    let merchant = resolveMerchant(req, body.merchantId);
+    let merchant = await resolveMerchant(req, body.merchantId);
     const merchantId = merchant ? merchant.id : (body.merchantId || '00000000-0000-0000-0000-000000000001');
     if (!merchant) {
       HttpServer.json(res, 404, { error: 'Merchant not found' });
