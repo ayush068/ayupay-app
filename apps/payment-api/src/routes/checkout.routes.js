@@ -368,9 +368,37 @@ export function registerCheckoutRoutes(server, ctx) {
       server.broadcastSse(session.id, 'status_change', { status: PaymentStatus.FAILED });
     }
 
-    // Terminal session handling: if session is terminal, return terminal state directly (CASE 4)
+// Terminal session handling: if session is terminal, return terminal state directly (CASE 4)
     if ([PaymentStatus.SUCCESS, PaymentStatus.FAILED, PaymentStatus.EXPIRED, PaymentStatus.CANCELLED].includes(session.status)) {
-   let merchant = ctx.merchantRepo.findById(session.merchantId);
+      const merchant = ctx.merchantRepo.findById(session.merchantId);
+      const branding = {
+        appName: merchant?.businessName || 'YOUPI PG',
+        primaryColor: '#2563eb',
+        ...(merchant?.branding || {})
+      };
+      HttpServer.json(res, 200, {
+        id: session.id,
+        paymentId: session.id,
+        orderId: session.orderId,
+        amount: toRupeesString(session.amountPaise),
+        amountPaise: session.amountPaise.toString(),
+        currency: session.currency,
+        status: session.status,
+        timeRemainingSeconds: 0,
+        isTerminal: true,
+        branding
+      });
+      return;
+    }
+
+    // Device-level session binding validation (Section 8 & 9)
+    const deviceAccess = checkSessionDeviceAccess(session, req, null, ctx);
+    if (!deviceAccess.allowed) {
+      HttpServer.json(res, deviceAccess.statusCode || 409, deviceAccess.body);
+      return;
+    }
+
+    let merchant = ctx.merchantRepo.findById(session.merchantId);
     const snapshot = session.metadata?.receivingAccountSnapshot;
     let receivingAccount = session.receivingAccountId
       ? ctx.accountRepo.findById(session.receivingAccountId)
