@@ -45,11 +45,12 @@ export class CheckoutServer {
     this.template = fs.readFileSync(this.htmlTemplatePath, 'utf8');
   }
 
- async fetchPaymentState(paymentId) {
+async fetchPaymentState(paymentId) {
     try {
-      const apiBase = (process.env.NODE_ENV === 'production'
-        ? (process.env.PUBLIC_PAYMENT_API_URL || this.apiBaseUrl || 'https://api.ayupay.org')
-        : this.apiBaseUrl
+      const configured = process.env.PUBLIC_PAYMENT_API_URL || process.env.BASE_PAYMENT_API_URL || '';
+      const apiBase = (configured && !configured.includes('localhost') && !configured.includes('127.0.0.1')
+        ? configured
+        : 'https://api.ayupay.org'
       ).replace(/\/+$/, '');
       const res = await fetch(`${apiBase}/api/v1/checkout/${paymentId}/state`, {
         headers: { 'X-Internal-Render': 'true' }
@@ -60,7 +61,6 @@ export class CheckoutServer {
       return null;
     }
   }
-
   renderHtml(paymentId, state) {
     try {
       this.template = fs.readFileSync(this.htmlTemplatePath, 'utf8');
