@@ -45,10 +45,13 @@ export class CheckoutServer {
     this.template = fs.readFileSync(this.htmlTemplatePath, 'utf8');
   }
 
-  async fetchPaymentState(paymentId) {
+ async fetchPaymentState(paymentId) {
     try {
-      const internalPort = process.env.PAYMENT_API_PORT || 6100;
-      const res = await fetch(`http://127.0.0.1:${internalPort}/api/v1/checkout/${paymentId}/state`, {
+      const apiBase = (process.env.NODE_ENV === 'production'
+        ? (process.env.PUBLIC_PAYMENT_API_URL || this.apiBaseUrl || 'https://api.ayupay.org')
+        : this.apiBaseUrl
+      ).replace(/\/+$/, '');
+      const res = await fetch(`${apiBase}/api/v1/checkout/${paymentId}/state`, {
         headers: { 'X-Internal-Render': 'true' }
       });
       if (!res.ok) return null;
