@@ -299,8 +299,7 @@ export function registerAdminRoutes(server, ctx) {
       FROM contact_inquiries WHERE merchant_id = ? ORDER BY created_at DESC LIMIT 100`, [merchant.id]);
     HttpServer.json(res, 200, { summary, visits, inquiries });
   });
-
- // Merchant directory used by the admin client switcher. Never return secrets here.
+// Merchant directory used by the admin client switcher. Never return secrets here.
   server.get('/api/v1/admin/merchants', async (req, res) => {
     const localMerchants = ctx.merchantRepo.findAll().map(merchant => ({
       id: merchant.id,
@@ -311,16 +310,17 @@ export function registerAdminRoutes(server, ctx) {
     if (supabase) {
       const { data: sbClients, error } = await supabase
         .from('clients')
-        .select('id, business_name, slug');
+        .select('id, name, slug, api_key');
 
       if (!error && Array.isArray(sbClients)) {
         const mergedMap = new Map(localMerchants.map(m => [m.slug, m]));
         for (const c of sbClients) {
-          if (c.slug && !mergedMap.has(c.slug)) {
-            mergedMap.set(c.slug, {
-              id: c.id,
-              businessName: c.business_name,
-              slug: c.slug
+          const clientSlug = c.slug || String(c.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+          if (clientSlug && !mergedMap.has(clientSlug)) {
+            mergedMap.set(clientSlug, {
+              id: c.api_key || String(c.id),
+              businessName: c.name,
+              slug: clientSlug
             });
           }
         }
@@ -374,18 +374,25 @@ export function registerAdminRoutes(server, ctx) {
       return;
     }
 
+    const saveToSupabase = async (merchantRecord) => {
+      if (!supabase) return;
+      const { error: sbError } = await supabase.from('clients').upsert({
+        name: merchantRecord.businessName,
+        email: contactEmail,
+        phone: contactPhone,
+        api_key: merchantRecord.id,
+        slug: merchantRecord.slug,
+        website_url: websiteUrl || null
+      }, { onConflict: 'slug' });
+
+      if (sbError) {
+        console.error('[Supabase Client Save Error]:', sbError.message);
+      }
+    };
+
     const existing = ctx.merchantRepo.findBySlug(slug);
     if (existing) {
-      if (supabase) {
-        await supabase.from('clients').upsert({
-          id: existing.id,
-          business_name: existing.businessName,
-          slug: existing.slug,
-          contact_email: contactEmail,
-          contact_phone: contactPhone,
-          website_url: websiteUrl || null
-        }, { onConflict: 'slug' });
-      }
+      await saveToSupabase(existing);
       HttpServer.json(res, 200, {
         success: true,
         existed: true,
@@ -403,21 +410,7 @@ export function registerAdminRoutes(server, ctx) {
         branding: { appName: businessName, websiteUrl, envMode: 'production' }
       });
 
-      if (supabase) {
-        const { error: sbError } = await supabase.from('clients').upsert({
-          id: merchant.id,
-          business_name: merchant.businessName,
-          slug: merchant.slug,
-          contact_email: contactEmail,
-          contact_phone: contactPhone,
-          website_url: websiteUrl || null,
-          created_at: new Date().toISOString()
-        }, { onConflict: 'slug' });
-
-        if (sbError) {
-          console.error('[Supabase Client Save Error]:', sbError.message);
-        }
-      }
+      await saveToSupabase(merchant);
 
       ctx.auditRepo?.log({
         merchantId: merchant.id,
