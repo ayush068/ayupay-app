@@ -1,6 +1,11 @@
+import { createClient } from '@supabase/supabase-js';
 import { HttpServer } from '../server.js';
 import { toRupeesString, buildUpiUri, PaymentStatus, PaymentMethod, UPI_PROVIDERS } from '@youpi/common';
 import { validateSessionDeviceAccess } from '@youpi/core';
+
+const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_KEY)
+  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY)
+  : null;
 
 /**
  * Validates device access to an active payment session.
@@ -365,35 +370,7 @@ export function registerCheckoutRoutes(server, ctx) {
 
     // Terminal session handling: if session is terminal, return terminal state directly (CASE 4)
     if ([PaymentStatus.SUCCESS, PaymentStatus.FAILED, PaymentStatus.EXPIRED, PaymentStatus.CANCELLED].includes(session.status)) {
-      const merchant = ctx.merchantRepo.findById(session.merchantId);
-      const branding = {
-        appName: 'YOUPI PG',
-        primaryColor: '#2563eb',
-        ...(merchant?.branding || {})
-      };
-      HttpServer.json(res, 200, {
-        id: session.id,
-        paymentId: session.id,
-        orderId: session.orderId,
-        amount: toRupeesString(session.amountPaise),
-        amountPaise: session.amountPaise.toString(),
-        currency: session.currency,
-        status: session.status,
-        timeRemainingSeconds: 0,
-        isTerminal: true,
-        branding
-      });
-      return;
-    }
-
-    // Device-level session binding validation (Section 8 & 9)
-    const deviceAccess = checkSessionDeviceAccess(session, req, null, ctx);
-    if (!deviceAccess.allowed) {
-      HttpServer.json(res, deviceAccess.statusCode || 409, deviceAccess.body);
-      return;
-    }
-
-    const merchant = ctx.merchantRepo.findById(session.merchantId);
+   let merchant = ctx.merchantRepo.findById(session.merchantId);
     const snapshot = session.metadata?.receivingAccountSnapshot;
     let receivingAccount = session.receivingAccountId
       ? ctx.accountRepo.findById(session.receivingAccountId)
@@ -406,8 +383,38 @@ export function registerCheckoutRoutes(server, ctx) {
       receivingAccount = ctx.accountRepo.findActiveForMerchant(session.merchantId);
     }
 
-    const payeeVpa = receivingAccount?.upiId || snapshot?.upiId || null;
-    const payeeName = receivingAccount?.payeeName || snapshot?.payeeName || merchant?.businessName || 'Merchant Store';
+    let payeeVpa = receivingAccount?.upiId || snapshot?.upiId || null;
+    let payeeName = receivingAccount?.payeeName || snapshot?.payeeName || merchant?.businessName || 'Merchant Store';
+
+    // Always pull latest client name & active UPI VPA from Supabase so checkout never shows stale names
+    if (supabase) {
+      const [{ data: sbClient }, { data: sbUpi }] = await Promise.all([
+        supabase.from('clients').select('name').eq('api_key', session.merchantId).maybeSingle(),
+        supabase.from('upi_accounts').select('*').eq('merchant_id', session.merchantId).eq('is_active', true).maybeSingle()
+      ]);
+
+      if (sbClient?.name) {
+        merchant = {
+          ...(merchant || { id: session.merchantId }),
+          businessName: sbClient.name,
+          branding: { ...(merchant?.branding || {}), appName: sbClient.name }
+        };
+      }
+
+      if (sbUpi) {
+        payeeVpa = sbUpi.upi_id;
+        payeeName = sbUpi.payee_name;
+        try {
+          receivingAccount = ctx.accountRepo.upsertActiveForMerchant(
+            session.merchantId,
+            sbUpi.upi_id,
+            sbUpi.payee_name,
+            true
+          );
+        } catch {}
+      }
+    }
+
     const isMerchantEnabled = receivingAccount
       ? Boolean(receivingAccount.isMerchantEnabled)
       : (snapshot?.isMerchantEnabled !== undefined ? Boolean(snapshot.isMerchantEnabled) : true);
