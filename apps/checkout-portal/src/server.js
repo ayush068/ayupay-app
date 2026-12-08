@@ -218,8 +218,7 @@ async fetchPaymentState(paymentId) {
           return;
         }
       }
-
-    // QR SVG: GET /checkout/:id/qr.svg (Direct from merchant receiving account)
+// QR SVG: GET /checkout/:id/qr.svg (Direct from merchant receiving account)
       const qrMatch = pathname.match(/^\/checkout\/([^/]+)\/qr\.svg$/);
       if (qrMatch) {
         const paymentId = qrMatch[1];
@@ -227,10 +226,15 @@ async fetchPaymentState(paymentId) {
 
         let payeeVpa = state?.payeeVpa || '';
         let payeeName = state?.payeeName || state?.merchantName || 'AyuPay';
-        const amount = state?.amount || '100.00';
-        const orderId = state?.orderId || paymentId;
 
-        // Always prefer active VPA from Supabase upi_accounts
+        const resolvedAmount = state?.amount
+          ? String(state.amount)
+          : (state?.amountPaise !== undefined && state?.amountPaise !== null
+              ? (Number(state.amountPaise) / 100).toFixed(2)
+              : (url.searchParams.get('amount') || ''));
+
+        const orderId = state?.orderId || url.searchParams.get('orderId') || paymentId;
+
         if (process.env.SUPABASE_URL && process.env.SUPABASE_KEY) {
           try {
             const sbRes = await fetch(
@@ -252,9 +256,10 @@ async fetchPaymentState(paymentId) {
           } catch {}
         }
 
-        const upiUri = payeeVpa
-          ? `upi://pay?pa=${encodeURIComponent(payeeVpa)}&pn=${encodeURIComponent(payeeName)}&am=${encodeURIComponent(amount)}&cu=INR&tn=${encodeURIComponent(orderId)}`
-          : (state?.upiUri || `upi://pay?pa=${encodeURIComponent('merchant@upi')}&pn=${encodeURIComponent(payeeName)}&am=${encodeURIComponent(amount)}&tn=${encodeURIComponent(orderId)}`);
+        const amountParam = resolvedAmount ? `&am=${encodeURIComponent(resolvedAmount)}` : '';
+        const upiUri = state?.upiUri || (payeeVpa
+          ? `upi://pay?pa=${encodeURIComponent(payeeVpa)}&pn=${encodeURIComponent(payeeName)}${amountParam}&cu=INR&tn=${encodeURIComponent(orderId)}`
+          : `upi://pay?pa=${encodeURIComponent('merchant@upi')}&pn=${encodeURIComponent(payeeName)}${amountParam}&tn=${encodeURIComponent(orderId)}`);
 
         const svg = generateQrSvg(upiUri, 220);
         res.writeHead(200, {
