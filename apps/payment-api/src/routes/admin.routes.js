@@ -100,6 +100,7 @@ function resolveSellingModeAndMethods(body, currentBranding = {}) {
  */
 export function registerAdminRoutes(server, ctx) {
   const clientLoginAttempts = new Map();
+
 const resolveMerchant = async (req, explicitId = null) => {
     const targetId = explicitId || (req ? (req.query?.merchantId || req.headers?.['x-merchant-id']) : null);
     if (targetId) {
@@ -115,37 +116,28 @@ const resolveMerchant = async (req, explicitId = null) => {
 
         if (sbClient) {
           const slug = sbClient.slug || String(sbClient.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-          const bySlug = ctx.merchantRepo.findBySlug(slug);
-          if (bySlug) return bySlug;
+          let localMerchant = ctx.merchantRepo.findBySlug(slug);
 
-          // Ensure merchant exists in SQLite so UPI accounts & settings don't fail FK checks
-          try {
-            ctx.db.execute(
-              `INSERT OR IGNORE INTO merchants (id, business_name, slug, contact_email, contact_phone, branding_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                sbClient.api_key,
-                sbClient.name,
-                slug,
-                sbClient.email || '',
-                sbClient.phone || '',
-                JSON.stringify({ appName: sbClient.name, websiteUrl: sbClient.website_url || '', envMode: 'production' }),
-                new Date().toISOString(),
-                new Date().toISOString()
-              ]
-            );
-            const synced = ctx.merchantRepo.findById(sbClient.api_key);
-            if (synced) return synced;
-          } catch {}
+          if (!localMerchant) {
+            localMerchant = ctx.merchantRepo.create({
+              businessName: sbClient.name,
+              slug,
+              contactEmail: sbClient.email || 'merchant@ayupay.org',
+              contactPhone: sbClient.phone || '0000000000',
+              branding: { appName: sbClient.name, websiteUrl: sbClient.website_url || '', envMode: 'production' }
+            });
+          }
 
-          return {
-            id: sbClient.api_key || String(sbClient.id),
-            businessName: sbClient.name,
-            slug,
-            contactEmail: sbClient.email,
-            contactPhone: sbClient.phone,
-            branding: { appName: sbClient.name, websiteUrl: sbClient.website_url }
-          };
+          // Align SQLite merchant ID with Supabase api_key so all foreign keys & frontend IDs match
+          if (sbClient.api_key && localMerchant.id !== sbClient.api_key) {
+            try {
+              ctx.db.execute('UPDATE merchants SET id = ? WHERE slug = ?', [sbClient.api_key, slug]);
+              const synced = ctx.merchantRepo.findById(sbClient.api_key);
+              if (synced) return synced;
+            } catch {}
+          }
+
+          return localMerchant;
         }
       }
     }
@@ -153,6 +145,8 @@ const resolveMerchant = async (req, explicitId = null) => {
       ? ctx.merchantRepo.getDefault()
       : (ctx.merchantRepo.findById('00000000-0000-0000-0000-000000000001') || ctx.merchantRepo.findAll()[0]);
   };
+
+  
   const getClientSession = (req) => {
     const token = String(req.headers?.authorization || '').replace(/^Bearer\s+/i, '').trim();
     if (!token) return null;
