@@ -224,7 +224,37 @@ async fetchPaymentState(paymentId) {
       if (qrMatch) {
         const paymentId = qrMatch[1];
         const state = await this.fetchPaymentState(paymentId);
-        const upiUri = state?.upiUri || `upi://pay?pa=${encodeURIComponent(state?.payeeVpa || 'merchant@upi')}&pn=${encodeURIComponent(state?.merchantName || 'Store')}&am=${encodeURIComponent(state?.amount || '100.00')}&tn=${encodeURIComponent(paymentId)}`;
+
+        let payeeVpa = state?.payeeVpa || '';
+        let payeeName = state?.payeeName || state?.merchantName || 'AyuPay';
+        const amount = state?.amount || '100.00';
+        const orderId = state?.orderId || paymentId;
+
+        // Direct Supabase fallback if state fetch failed or returned no VPA
+        if (!payeeVpa && process.env.SUPABASE_URL && process.env.SUPABASE_KEY) {
+          try {
+            const sbRes = await fetch(
+              `${process.env.SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/upi_accounts?is_active=eq.true&order=updated_at.desc&limit=1`,
+              {
+                headers: {
+                  apikey: process.env.SUPABASE_KEY,
+                  Authorization: `Bearer ${process.env.SUPABASE_KEY}`
+                }
+              }
+            );
+            if (sbRes.ok) {
+              const rows = await sbRes.json();
+              if (Array.isArray(rows) && rows[0]) {
+                payeeVpa = rows[0].upi_id;
+                payeeName = rows[0].payee_name || payeeName;
+              }
+            }
+          } catch {}
+        }
+
+        const upiUri = state?.upiUri || (payeeVpa
+          ? `upi://pay?pa=${encodeURIComponent(payeeVpa)}&pn=${encodeURIComponent(payeeName)}&am=${encodeURIComponent(amount)}&cu=INR&tn=${encodeURIComponent(orderId)}`
+          : `upi://pay?pa=${encodeURIComponent('merchant@upi')}&pn=${encodeURIComponent(payeeName)}&am=${encodeURIComponent(amount)}&tn=${encodeURIComponent(orderId)}`);
 
         const svg = generateQrSvg(upiUri, 220);
         res.writeHead(200, {
